@@ -177,6 +177,19 @@ class TicketStageFsm:
             TicketStage.AWAITING_ACTION,
         ) or self._pending is not None
 
+    @property
+    def pending_ticket_id(self) -> str | None:
+        """Ticket id of the received defect segment still awaiting its rework block."""
+        return self._pending.ticket_id if self._pending is not None else None
+
+    def pending_defect_excerpt(self) -> str:
+        """Original raw text of the uncommitted defect segment awaiting rework action.
+
+        Used when a process-spec switch invalidates the pending chain so the
+        original weld-spot measurements are preserved instead of a placeholder.
+        """
+        return self._pending.raw_text if self._pending is not None else ""
+
     def feed_tokens(self, tokens: list[LexToken]) -> list[StageEvent]:
         events: list[StageEvent] = []
         for token in tokens:

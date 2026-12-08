@@ -338,18 +338,29 @@ class WeldSessionStore:
                     raise OptimisticLockError(
                         f"Spec lock conflict: expected revision {expected_lock_revision}, actual {actual_rev}"
                     )
+                new_lock_revision = expected_lock_revision + 1
                 self._conn.execute("UPDATE process_specs SET is_active = 0")
                 self._conn.execute(
                     "UPDATE process_specs SET is_active = 1, updated_at = ? WHERE spec_version = ?",
                     (now, target_version),
                 )
+                # Every switch bumps the lock epoch, so any session not bound to the
+                # fresh (spec_version, lock_revision) pair is stale — including sessions
+                # bound to the same spec *name* under an older lock revision.
                 self._conn.execute(
                     """
                     UPDATE vin_sessions
                     SET status = ?, session_revision = session_revision + 1, updated_at = ?
-                    WHERE bound_spec_version != ? AND status = ?
+                    WHERE status = ?
+                      AND (bound_spec_version != ? OR bound_lock_revision != ?)
                     """,
-                    (SessionState.STALE_ISOLATED.value, now, target_version, SessionState.ACTIVE.value),
+                    (
+                        SessionState.STALE_ISOLATED.value,
+                        now,
+                        SessionState.ACTIVE.value,
+                        target_version,
+                        new_lock_revision,
+                    ),
                 )
                 self._conn.execute("COMMIT")
                 self._spec_cache.clear()
@@ -381,7 +392,12 @@ class WeldSessionStore:
                         """,
                         (vin, station_id, active_ver, lock_rev, SessionState.ACTIVE.value, now),
                     )
-                elif existing["status"] == SessionState.STALE_ISOLATED.value:
+                elif existing["status"] == SessionState.STALE_ISOLATED.value or (
+                    str(existing["bound_spec_version"]) != active_ver
+                    or int(existing["bound_lock_revision"]) != lock_rev
+                ):
+                    # Rebind stale-isolated sessions and any ACTIVE session whose
+                    # (spec, lock) binding no longer matches the current epoch.
                     self._conn.execute(
                         """
                         UPDATE vin_sessions
@@ -544,7 +560,7 @@ class WeldSessionStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.execute(
+                cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO quarantine_records (
                         quarantine_id, vin, station_id, spec_version, reason_code, detail,
@@ -566,16 +582,19 @@ class WeldSessionStore:
                         now,
                     ),
                 )
-                self._conn.execute(
-                    """
-                    UPDATE vin_sessions
-                    SET tickets_quarantined = tickets_quarantined + 1,
-                        session_revision = session_revision + 1,
-                        updated_at = ?
-                    WHERE vin = ?
-                    """,
-                    (now, vin),
-                )
+                if cur.rowcount == 1:
+                    # Only a genuinely new isolation record may bump the per-session
+                    # counter; replayed duplicate bad frames must not inflate it.
+                    self._conn.execute(
+                        """
+                        UPDATE vin_sessions
+                        SET tickets_quarantined = tickets_quarantined + 1,
+                            session_revision = session_revision + 1,
+                            updated_at = ?
+                        WHERE vin = ?
+                        """,
+                        (now, vin),
+                    )
                 row = self._conn.execute(
                     "SELECT * FROM quarantine_records WHERE quarantine_id = ?",
                     (quarantine_id,),
@@ -610,6 +629,21 @@ class WeldSessionStore:
                 tuple(params),
             ).fetchall()
             return [self._row_to_release(r, deduplicated=False) for r in rows]
+
+    def find_release_by_ticket(self, vin: str, ticket_id: str) -> ReleaseOrderRecord | None:
+        """Return the latest atomically committed release for a VIN ticket, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM release_ledger
+                WHERE vin = ? AND ticket_id = ?
+                ORDER BY rowid DESC LIMIT 1
+                """,
+                (vin, ticket_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_release(row, deduplicated=False)
 
     def list_quarantine(self, vin: str | None = None) -> list[PersistedQuarantineRow]:
         with self._lock:

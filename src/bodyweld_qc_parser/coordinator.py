@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import tempfile
@@ -9,6 +10,7 @@ import threading
 import time
 import tracemalloc
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -49,6 +51,71 @@ class _VinPipeline:
     advisories: list[EarlyAdvisoryEvent] = field(default_factory=list)
     decisions: list[PolicyDecisionResult] = field(default_factory=list)
     quarantines: list[QuarantineEntry] = field(default_factory=list)
+
+
+class SpecSwitchChainDisposition(str, Enum):
+    """Per-chain verdict when a process-spec switch lands mid-flight."""
+
+    COMMITTED_CONTINUE_REWORK = "COMMITTED_CONTINUE_REWORK"
+    INVALIDATED_PENDING = "INVALIDATED_PENDING"
+
+
+@dataclass(frozen=True)
+class SpecSwitchChainVerdict:
+    """Verifiable per-VIN chain outcome decided by atomic commit state at spec switch.
+
+    A chain whose adjudication was already atomically committed continues rework
+    under the committed decision (never rolled back); a still-pending chain is
+    invalidated and quarantined with its original half-frame payload preserved.
+    """
+
+    vin: str
+    station_id: str
+    disposition: SpecSwitchChainDisposition
+    ticket_id: str = ""
+    release_id: str | None = None
+    committed_decision: str = ""
+    committed_spec_version: str = ""
+    quarantine_id: str = ""
+    payload_sha256: str = ""
+    dropped_excerpt: str = ""
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vin": self.vin,
+            "station_id": self.station_id,
+            "disposition": self.disposition.value,
+            "ticket_id": self.ticket_id,
+            "release_id": self.release_id,
+            "committed_decision": self.committed_decision,
+            "committed_spec_version": self.committed_spec_version,
+            "quarantine_id": self.quarantine_id,
+            "payload_sha256": self.payload_sha256,
+            "dropped_excerpt": self.dropped_excerpt,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class SpecSwitchOutcome:
+    """Verifiable result of an atomic process-spec switch or rollback."""
+
+    new_spec: ProcessSpecProfile
+    isolated: tuple[QuarantineEntry, ...]
+    chain_verdicts: tuple[SpecSwitchChainVerdict, ...]
+
+    def __iter__(self):
+        # Backward-compatible unpacking: new_spec, isolated = switch_spec_version(...)
+        yield self.new_spec
+        yield list(self.isolated)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "new_spec": self.new_spec.to_dict(),
+            "isolated": [q.to_dict() for q in self.isolated],
+            "chain_verdicts": [v.to_dict() for v in self.chain_verdicts],
+        }
 
 
 @dataclass(frozen=True)
@@ -328,8 +395,15 @@ class WeldQcCoordinator:
         self,
         target_version: str,
         expected_lock_revision: int | None = None,
-    ) -> tuple[ProcessSpecProfile, list[QuarantineEntry]]:
-        """Switch or roll back active welding process spec and isolate stale partial frames."""
+    ) -> SpecSwitchOutcome:
+        """Switch or roll back active welding process spec and isolate stale partial frames.
+
+        Every in-flight chain on a stale VIN is dropped from the pipeline (epoch
+        hygiene), then adjudicated by its atomic commit state: chains with an
+        already-committed release continue rework under the committed decision and
+        are never rolled back, while still-pending chains are invalidated and
+        quarantined with the original half-frame payload fully preserved.
+        """
         with self._lock:
             if expected_lock_revision is None:
                 expected_lock_revision = self.store.get_active_spec().lock_revision
@@ -337,6 +411,7 @@ class WeldQcCoordinator:
             buffer_drops: list[StaleFrameDrop] = self.feed_buffer.on_spec_version_changed(new_spec)
             drop_map = {drop.vin: drop for drop in buffer_drops}
             isolated: list[QuarantineEntry] = []
+            verdicts: list[SpecSwitchChainVerdict] = []
 
             for vin, pipe in list(self._pipelines.items()):
                 was_stale = (
@@ -347,22 +422,67 @@ class WeldQcCoordinator:
                     continue
                 had_partial = pipe.lexer.in_fence or pipe.fsm.has_in_flight_state or vin in drop_map
                 if had_partial:
-                    dropped_raw = drop_map[vin].dropped_bytes if vin in drop_map else b""
-                    if not dropped_raw:
-                        excerpt_text = pipe.lexer.partial_excerpt()
-                        dropped_raw = (
-                            excerpt_text.encode("utf-8") if excerpt_text else b"<in-flight-partial-frame>"
-                        )
-                    entry = self.quarantine.quarantine_stale_bytes(
-                        vin=vin,
-                        station_id=pipe.station_id,
-                        stale_spec_version=pipe.bound_spec_version,
-                        new_spec_version=new_spec.spec_version,
-                        dropped_bytes=dropped_raw,
-                        start_char=pipe.stitcher.snapshot().chars_emitted,
+                    dropped_raw = self._collect_half_frame_bytes(pipe, drop_map.get(vin))
+                    dropped_sha256 = hashlib.sha256(dropped_raw).hexdigest()
+                    dropped_excerpt = dropped_raw.decode("utf-8", errors="replace")[:240]
+                    pending_ticket_id = pipe.fsm.pending_ticket_id
+                    committed = (
+                        self.store.find_release_by_ticket(vin, pending_ticket_id)
+                        if pending_ticket_id
+                        else None
                     )
-                    isolated.append(entry)
-                    pipe.quarantines.append(entry)
+                    if committed is not None:
+                        # Adjudication already atomically committed: keep the release,
+                        # continue rework under the committed decision, no rollback.
+                        verdicts.append(
+                            SpecSwitchChainVerdict(
+                                vin=vin,
+                                station_id=pipe.station_id,
+                                disposition=SpecSwitchChainDisposition.COMMITTED_CONTINUE_REWORK,
+                                ticket_id=pending_ticket_id or "",
+                                release_id=committed.release_id,
+                                committed_decision=committed.decision,
+                                committed_spec_version=committed.spec_version,
+                                payload_sha256=dropped_sha256,
+                                dropped_excerpt=dropped_excerpt,
+                                detail=(
+                                    f"Adjudication {committed.release_id} ({committed.decision}) committed "
+                                    f"under {committed.spec_version}@{committed.spec_revision}; rework "
+                                    f"continues, uncommitted residual frame dropped without rollback"
+                                ),
+                            )
+                        )
+                    else:
+                        # Never committed: invalidate the pending chain so it cannot
+                        # mix old-epoch thresholds into the new spec, preserving the
+                        # original weld-spot payload for audit and re-report.
+                        entry = self.quarantine.quarantine_stale_bytes(
+                            vin=vin,
+                            station_id=pipe.station_id,
+                            stale_spec_version=pipe.bound_spec_version,
+                            new_spec_version=new_spec.spec_version,
+                            dropped_bytes=dropped_raw,
+                            start_char=pipe.stitcher.snapshot().chars_emitted,
+                            pending_ticket_id=pending_ticket_id,
+                        )
+                        isolated.append(entry)
+                        pipe.quarantines.append(entry)
+                        verdicts.append(
+                            SpecSwitchChainVerdict(
+                                vin=vin,
+                                station_id=pipe.station_id,
+                                disposition=SpecSwitchChainDisposition.INVALIDATED_PENDING,
+                                ticket_id=pending_ticket_id or "",
+                                quarantine_id=entry.quarantine_id,
+                                payload_sha256=entry.payload_sha256,
+                                dropped_excerpt=dropped_excerpt,
+                                detail=(
+                                    "Pending chain never atomically committed; invalidated on "
+                                    f"switch to {new_spec.spec_version} and quarantined as "
+                                    f"{entry.quarantine_id}"
+                                ),
+                            )
+                        )
                 pipe.stitcher.reset()
                 pipe.lexer.reset()
                 pipe.fsm.reset()
@@ -373,7 +493,32 @@ class WeldQcCoordinator:
                 self.store.bind_or_get_session(vin, pipe.station_id)
                 self.feed_buffer.set_in_flight(vin, False)
 
-            return new_spec, isolated
+            return SpecSwitchOutcome(
+                new_spec=new_spec,
+                isolated=tuple(isolated),
+                chain_verdicts=tuple(verdicts),
+            )
+
+    @staticmethod
+    def _collect_half_frame_bytes(pipe: _VinPipeline, drop: StaleFrameDrop | None) -> bytes:
+        """Reassemble the original uncommitted half-frame in stream order.
+
+        Concatenates the FSM-held defect segment awaiting rework, the lexer's
+        currently open fence/line fragment, and any undrained buffer bytes so no
+        original weld-spot data is replaced by a bare placeholder.
+        """
+        segments: list[bytes] = []
+        fsm_pending = pipe.fsm.pending_defect_excerpt()
+        if fsm_pending:
+            segments.append(fsm_pending.encode("utf-8"))
+        lexer_partial = pipe.lexer.partial_excerpt()
+        if lexer_partial:
+            segments.append(lexer_partial.encode("utf-8"))
+        if drop is not None and drop.dropped_bytes:
+            segments.append(drop.dropped_bytes)
+        if not segments:
+            return b"<in-flight-partial-frame>"
+        return b"\n".join(segments)
 
 
 def build_demo_stream_bytes() -> bytes:
@@ -470,8 +615,42 @@ def run_demo_workflow(data_dir: str | Path) -> dict[str, Any]:
         # Feed partial uncommitted frame on another VIN, then switch spec to GBW-2025.1
         partial = b"```weld-ticket\n{\"ticket_id\": \"BW-STALE-01\", \"spot_id\": \"WP-01\", "
         coord.feed_chunk(vin="LBVBIW2604000202", station_id="ST-FRAMING-12", chunk=partial, eof=False)
+
+        # Third VIN: fully adjudicated chain committed, then a pending re-inspection
+        # defect segment for the same ticket still awaiting its rework block.
+        committed_then_pending = (
+            "```weld-ticket\n"
+            '{"ticket_id": "BW-2026-0200", "spot_id": "WP-RR-071", "zone": "ROOF_RAIL", '
+            '"defect_code": "BW-EDGE-05", "nugget_mm": "4.5 mm", "force_n": "3,000 N"}\n'
+            "```\n"
+            "```weld-rework\n"
+            "ticket_id: BW-2026-0200\n"
+            "requested_action: REWORK_SPOT_ADD\n"
+            "operator_id: OP-3310\n"
+            "```\n"
+        ).encode("utf-8")
+        coord.ingest_chunks(
+            vin="LBVBIW2604000303",
+            station_id="ST-FRAMING-13",
+            chunks=[committed_then_pending],
+        )
+        pending_reinspect = (
+            "```weld-ticket\n"
+            '{"ticket_id": "BW-2026-0200", "spot_id": "WP-RR-072", "zone": "ROOF_RAIL", '
+            '"defect_code": "BW-SHIFT-08", "nugget_mm": "4.6 mm", "force_n": "3,050 N"}\n'
+            "```\n"
+        ).encode("utf-8")
+        coord.feed_chunk(
+            vin="LBVBIW2604000303",
+            station_id="ST-FRAMING-13",
+            chunk=pending_reinspect,
+            eof=False,
+        )
+
         active = coord.store.get_active_spec()
-        switched_spec, stale_isolated = coord.switch_spec_version("GBW-2025.1", active.lock_revision)
+        switch_outcome = coord.switch_spec_version("GBW-2025.1", active.lock_revision)
+        switched_spec = switch_outcome.new_spec
+        stale_isolated = list(switch_outcome.isolated)
 
         # New ticket under GBW-2025.1 accepts legacy BW-MARK-09 cleanly
         legacy_stream = (
@@ -498,6 +677,7 @@ def run_demo_workflow(data_dir: str | Path) -> dict[str, Any]:
             },
             "idempotent_retry": [d.to_dict() for d in retry_outcome.decisions],
             "stale_frames_isolated_on_spec_switch": [q.to_dict() for q in stale_isolated],
+            "spec_switch_chain_verdicts": [v.to_dict() for v in switch_outcome.chain_verdicts],
             "post_switch_decisions": [d.to_dict() for d in post_switch_outcome.decisions],
             "persisted_releases_total": len(coord.store.list_releases()),
             "persisted_quarantine_total": len(coord.store.list_quarantine()),
@@ -663,8 +843,16 @@ def run_fuzz_suite(seed: int = 42, iterations: int = 40, data_dir: str | Path | 
                 eof=False,
             )
             cur = coord.store.get_active_spec()
-            _, isolated = coord.switch_spec_version("GBW-2025.1", cur.lock_revision)
-            spec_switch_isolated = len(isolated) == 1
+            switch_outcome = coord.switch_spec_version("GBW-2025.1", cur.lock_revision)
+            isolated = list(switch_outcome.isolated)
+            spec_switch_isolated = (
+                len(isolated) == 1
+                and "PARTIAL-01" in isolated[0].raw_excerpt
+                and any(
+                    v.disposition == SpecSwitchChainDisposition.INVALIDATED_PENDING
+                    for v in switch_outcome.chain_verdicts
+                )
+            )
         finally:
             coord.close()
             if db_file.exists():

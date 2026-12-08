@@ -17,12 +17,15 @@
 
 ## 2. 跨模块状态与工艺规范版本传播
 
-当工艺工程师通过 API 或协调器切换或回滚焊装工艺规范（例如 `GBW-2026.1` 切换至 `GBW-2025.1`）：
+当工艺工程师通过 API 或协调器切换或回滚焊装工艺规范（例如 `GBW-2026.1` 切换至 `GBW-2025.1`，或切回同名旧规范）：
 
-1. `weld_session_store.switch_active_spec` 以 `expected_lock_revision` 乐观锁原子更新 `spec_meta`，并将所有绑定旧版本的活跃 `vin_sessions` 标记为 `STALE_ISOLATED`。
+1. `weld_session_store.switch_active_spec` 以 `expected_lock_revision` 乐观锁原子更新 `spec_meta`，锁纪元单调递增；所有未绑定新 `(spec_version, lock_revision)` 的 `ACTIVE` 会话一律标记 `STALE_ISOLATED`——包括绑定**同名旧纪元**的会话，杜绝切回同名旧规范时陈旧会话逃逸作废。`bind_or_get_session` 在绑定时同样核对 `(spec_version, lock_revision)` 二元组，不匹配的活跃会话即时重绑。
 2. `station_feed_buffer.on_spec_version_changed` 清空旧纪元 VIN 槽位中的未消费残余字节并产出 `StaleFrameDrop`。
-3. 协调器重置受影响 VIN 的拼接器、词法扫描器与状态机，并将未完结半帧登记至 `broken_ticket_quarantine`（`STALE_SPEC_PARTIAL_FRAME`），避免旧规范半帧混入新规范流或产生脏提交。
+3. 协调器重置受影响 VIN 的拼接器、词法扫描器与状态机，并按**裁决是否已原子提交**对每条在途链给出可核验裁决（`SpecSwitchChainVerdict`）：
+   - **已提交**（`release_ledger` 中已存在该 `ticket_id` 的裁决记录）→ `COMMITTED_CONTINUE_REWORK`：保留已提交放行/停线账本记录，返修按已提交裁决继续执行，不做全链回滚，被丢弃的残余帧原文随裁决留痕；
+   - **未提交**（仅收到缺陷段、等待返修动作块）→ `INVALIDATED_PENDING`：将半帧原始焊点数据（FSM 待定缺陷段原文 + 词法器未闭合块 + 缓冲区残余字节，按流序拼接）完整保留后登记 `STALE_SPEC_PARTIAL_FRAME` 隔离，杜绝占位串顶替原始数据，同时阻止待决链跨纪元混用旧阈值。
 4. 即使在并发窗口下有旧帧抵达 `rework_release_policy`，`commit_release_decision` 仍会在 SQLite 事务内再次核对 `(expected_spec_version, expected_lock_revision)`，彻底阻断陈旧版本提交。
+5. 隔离计数与持久记录始终一致：`record_quarantine` 仅在真正插入新行时递增会话隔离计数，指纹相同的重复坏帧（含重启后重放）不虚增计数；`summarize` 直接聚合持久化隔离台账，重启后汇总与记录不矛盾。
 
 ## 3. 任意切分等价性保障
 

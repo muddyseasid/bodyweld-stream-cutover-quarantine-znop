@@ -159,7 +159,7 @@ class WeldQcRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "expected_lock_revision must be int"})
                     return
             try:
-                new_spec, isolated = coord.switch_spec_version(target, expected_rev)
+                switch_outcome = coord.switch_spec_version(target, expected_rev)
             except SpecNotFoundError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
                 return
@@ -170,8 +170,9 @@ class WeldQcRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "active_spec": new_spec.to_dict(),
-                    "isolated_stale_frames": [item.to_dict() for item in isolated],
+                    "active_spec": switch_outcome.new_spec.to_dict(),
+                    "isolated_stale_frames": [item.to_dict() for item in switch_outcome.isolated],
+                    "chain_verdicts": [item.to_dict() for item in switch_outcome.chain_verdicts],
                 },
             )
             return

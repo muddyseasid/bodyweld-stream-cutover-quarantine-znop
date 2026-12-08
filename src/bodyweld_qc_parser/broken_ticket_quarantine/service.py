@@ -93,12 +93,14 @@ class BrokenTicketQuarantine:
         new_spec_version: str,
         dropped_bytes: bytes,
         start_char: int = 0,
+        pending_ticket_id: str | None = None,
     ) -> QuarantineEntry:
         digest = hashlib.sha256(dropped_bytes).hexdigest()
         excerpt = dropped_bytes.decode("utf-8", errors="replace")[: self._excerpt_limit]
+        ticket_clause = f" (pending ticket {pending_ticket_id})" if pending_ticket_id else ""
         detail = (
-            f"Isolated uncommitted partial frame ({len(dropped_bytes)} bytes) bound to {stale_spec_version} "
-            f"after switch to {new_spec_version}"
+            f"Isolated uncommitted partial frame{ticket_clause} ({len(dropped_bytes)} bytes) "
+            f"bound to {stale_spec_version} after switch to {new_spec_version}"
         )
         return self.record(
             vin=vin,
@@ -144,10 +146,13 @@ class BrokenTicketQuarantine:
             recovered=recovered,
         )
         with self._lock:
-            if qid not in self._seen_ids:
-                self._seen_ids.add(qid)
+            already_seen = entry.quarantine_id in self._seen_ids
+            if not already_seen:
+                self._seen_ids.add(entry.quarantine_id)
                 self._entries.append(entry)
-            if self._store is not None:
+            if self._store is not None and not already_seen:
+                # The store additionally dedupes by primary key across restarts, so a
+                # replayed duplicate bad frame never double-counts persisted counters.
                 self._store.record_quarantine(
                     quarantine_id=entry.quarantine_id,
                     vin=entry.vin,
@@ -209,6 +214,18 @@ class BrokenTicketQuarantine:
         return self._store.list_quarantine(vin=vin)
 
     def summarize(self, vin: str | None = None) -> QuarantineSummary:
+        if self._store is not None:
+            # Aggregate from durable records so the summary stays consistent with the
+            # persisted quarantine ledger even after a process restart.
+            rows = self._store.list_quarantine(vin=vin)
+            counts = Counter(row.reason_code for row in rows)
+            recovered = sum(1 for row in rows if row.recovered)
+            return QuarantineSummary(
+                total_entries=len(rows),
+                recovered_count=recovered,
+                unrecovered_count=len(rows) - recovered,
+                by_reason=dict(sorted(counts.items())),
+            )
         entries = self.list_entries(vin=vin)
         counts = Counter(e.reason.value for e in entries)
         recovered = sum(1 for e in entries if e.recovered)

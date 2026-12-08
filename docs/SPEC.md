@@ -43,8 +43,8 @@
 - `GET /healthz`：服务健康检查与当前活跃工艺规范版本、锁版本号、全局滞留字节数。
 - `GET /routes`：返回全部 HTTP 路由清单。
 - `GET /api/v1/specs`：列出全部工艺规范配置与当前生效版本。
-- `POST /api/v1/specs/switch`：提交 `{"target_version": "GBW-2025.1", "expected_lock_revision": 1}`，乐观锁冲突返回 `409`。
+- `POST /api/v1/specs/switch`：提交 `{"target_version": "GBW-2025.1", "expected_lock_revision": 1}`，乐观锁冲突返回 `409`。成功响应除 `active_spec` 与 `isolated_stale_frames` 外，还返回 `chain_verdicts`：逐在途链给出可核验裁决——`COMMITTED_CONTINUE_REWORK`（裁决已原子提交，返修按已提交裁决继续，附 `release_id`/已提交动作）或 `INVALIDATED_PENDING`（待决链作废并隔离，附 `quarantine_id` 与保留原始焊点数据的 `dropped_excerpt`/`payload_sha256`）。
 - `POST /api/v1/streams/ingest`：提交 `{"vin": "...", "station_id": "...", "stream_text": "...", "chunk_size": 7, "eof": true, "idempotency_key": "..."}`，返回早吐列表、放行裁决与隔离记录；超出背压配额返回 `429`。
 - `GET /api/v1/releases?vin=...&spec_version=...`：查询已原子提交的放行/停线记录。
-- `GET /api/v1/quarantine?vin=...`：查询异常工单隔离清单与原因分布汇总。
+- `GET /api/v1/quarantine?vin=...`：查询异常工单隔离清单与原因分布汇总；汇总直接聚合持久化台账，与记录逐条对应，重启后保持一致，重复坏帧不虚增计数。
 - `GET /api/v1/sessions?vin=...`：查询 VIN 会话断点与内存缓冲水位遥测。
