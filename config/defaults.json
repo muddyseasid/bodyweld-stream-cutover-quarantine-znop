@@ -1,0 +1,27 @@
+{
+  "service": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "default_spec_version": "GBW-2026.1"
+  },
+  "buffer_quota": {
+    "per_vin_max_bytes": 65536,
+    "high_watermark_ratio": 0.8,
+    "global_max_bytes": 1048576,
+    "compact_threshold_bytes": 4096
+  },
+  "lexer_limits": {
+    "max_line_chars": 8192,
+    "max_block_bytes": 32768,
+    "max_nesting_depth": 8,
+    "overflow_preview_chars": 256
+  },
+  "benchmark": {
+    "default_items": 600,
+    "chunk_bytes": 29
+  },
+  "fuzz": {
+    "default_seed": 42,
+    "default_iterations": 40
+  }
+}

@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bodyweld-qc-parser"
+version = "1.0.0"
+description = "Streaming Markdown-fenced welding QC ticket parser and defect code validator for automotive BIW lines."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+bodyweld-qc-parser = "bodyweld_qc_parser.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
